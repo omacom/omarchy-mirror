@@ -41,18 +41,16 @@ fi
 
 # 1) Add/refresh packages only (no deletes)
 echo "Upload packages from stage to R2 (additive)"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE \
-  --s3-no-head \
-  --ignore-existing --no-traverse \
-  --transfers=8 --checkers=32 \
+rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+  --ignore-existing \
+  --transfers=16 --checkers=128 \
   --exclude '**/*.db*' --exclude '**/*.files*' --exclude '/lastsync' --exclude '/lastupdate'
 
 # 1b) Re-check .sig files (tiny, so checksum comparison is cheap)
 echo "Ensure all .sig files are correct on R2"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE \
-  --s3-no-head \
-  --checksum --no-traverse \
-  --transfers=8 --checkers=32 \
+rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+  --checksum \
+  --transfers=16 --checkers=128 \
   --include '**/*.sig'
 
 # 2) Publish db/files, now that every package they name is there

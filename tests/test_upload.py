@@ -91,6 +91,14 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["copy", "copy", "copy"])
         self.assertFalse(any("--include /lastsync" in line for line in self.lines()))
 
+    def test_every_pass_lists_the_bucket_instead_of_no_traverse(self):
+        result = self.upload(failing_step="never")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in self.lines():
+            self.assertIn("--fast-list", line)
+            self.assertNotIn("--no-traverse", line)
+
 
 if __name__ == "__main__":
     unittest.main()
