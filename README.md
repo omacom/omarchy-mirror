@@ -12,17 +12,19 @@ The edge mirror tracks the very latest Arch repositories every hour. It's locate
 
 `bin/omarchy-mirror-sync` is that hourly job: `omarchy-mirror-stage` rsyncs the upstream into the local stage and stamps it with `lastsync`, then `omarchy-mirror-upload` publishes it. The stage's `lastsync` goes before rsync starts, and only a finished rsync writes it again, so a run that rsync does not finish leaves the stage without one, uploads nothing, and fails the service. `omarchy-mirror-copy-stage` and `omarchy-mirror-upload` refuse such a stage. The next hour's run tries again. The upstream's own `lastsync` and its temp files (`.<name>.<random>`) are kept out of the transfer, since no file of an Arch mirror starts with a dot, and rsync's `.~tmp~` scratch directories from an interrupted run are removed first. A sync holds `<stage>.lock` from its stage through its upload, and `omarchy-mirror-copy-stage` holds it on both stages, so two runs never share a stage.
 
+`bin/omarchy-mirror-promote` promotes any channel snapshot (`edge` to `rc`, `rc` to `stable`, or `stable` to `rc` when repairing) server-side between R2 buckets for both `x86_64` and `aarch64`, without re-syncing from upstream or copying across local disks. It validates both buckets, freezes a local copy of the source databases and freshness stamps, copies packages server-side first, verifies they landed, publishes the frozen databases, publishes `lastsync` (and `lastupdate` when present), and prunes obsolete objects last only if the source snapshot did not change mid-flight.
+
 On the mirror host:
 
 ```sh
-# When a feature release candidate is cut: a fresh Arch snapshot for rc
+# When a feature release candidate is cut: promote edge's exact snapshot to rc
 bin/omarchy-mirror-sync-rc
 
-# On release day, before stable packages are promoted: stable gets the rc snapshot as it is
+# On release day, before stable packages are promoted: promote rc's exact snapshot to stable
 bin/omarchy-mirror-sync-stable-from-rc
 ```
 
-Snapshots only move forward, from upstream to rc to stable, and stable never syncs from upstream itself. A patch release candidate leaves the mirrors alone: since the last release, rc and stable serve the same snapshot. The copy to stable refuses to move it to an older snapshot than it serves.
+Snapshots only move forward, from edge to rc to stable; neither rc nor stable ever syncs from upstream. A patch release candidate leaves the mirrors alone: since the last release, rc and stable serve the same snapshot. Every promotion refuses to move a destination bucket to an older snapshot than it serves, to overwrite a populated bucket without a readable `lastsync`, or to drop a repository database the destination currently serves.
 
 Promote the mirror before the packages. `stable-mirror.omarchy.org/lastsync` matches `rc-mirror.omarchy.org/lastsync` once the copy is up, and only then should stable packages be promoted. Stable packages built against the new snapshot would otherwise reach machines that still get the old one.
 
@@ -106,14 +108,14 @@ Two options on the stager make it fit for unattended use:
 
 Each run stamps the whole mirror at `/lastsync`, as x86_64's is, beside each repository's own `aarch64/<repo>/lastsync`: the stager can be run for some repositories only, so it keeps freshness per repository, and the hourly job, which stages all four, gives the root [core]'s stamp. The stamps go up last, once every database they stand for is up.
 
-rc and stable are never synced from upstream. `omarchy-mirror-promote-arm` copies one bucket onto another, server-side and by checksum. It refuses an empty source, a destination it cannot list, refuses to serve a bucket's machines an older snapshot than they have (comparing `/lastsync`, or `aarch64/core/lastsync` in a bucket last published without one), and copies again if the source's databases changed while it ran. A first full copy is about 27,000 objects and takes a few minutes; later ones copy only what changed. Nothing runs it on a schedule:
+rc and stable are never synced from upstream. Both architectures share `bin/omarchy-mirror-promote` (with `bin/omarchy-mirror-promote-arm` kept as a thin wrapper for existing callers), comparing `/lastsync` (or `aarch64/core/lastsync` for buckets last published without a root stamp). A first full copy is about 27,000 objects and takes a few minutes; later ones copy only what changed. Nothing runs it on a schedule:
 
 ```sh
 # When a release candidate is cut
-bin/omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm --to omarchy:omarchy-mirror-arm-rc
+bin/omarchy-mirror-promote --from omarchy:omarchy-mirror-arm --to omarchy:omarchy-mirror-arm-rc
 
 # On release day
-bin/omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm-rc --to omarchy:omarchy-mirror-arm-stable
+bin/omarchy-mirror-promote --from omarchy:omarchy-mirror-arm-rc --to omarchy:omarchy-mirror-arm-stable
 ```
 
 `bin/setup-arm` installs the dependencies (a current rclone from rclone.org; the distribution's is years old), the pinned keyring and the hourly timer. R2 credentials come from `/etc/omarchy-mirror/r2.env` (mode 600) as `RCLONE_CONFIG_OMARCHY_*` variables; a token limited to the three ARM buckets also needs `RCLONE_CONFIG_OMARCHY_NO_CHECK_BUCKET=true`.

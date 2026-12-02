@@ -1,4 +1,15 @@
 #!/bin/bash
 
+# Promote the current x86_64 edge snapshot to rc server-side in R2.
+# rc never re-syncs from upstream Arch, so it matches edge byte for byte.
+
+set -euo pipefail
+
+if [[ $# -gt 1 || ($# -eq 1 && $1 != "--verbose") ]]; then
+  echo "Usage: $0 [--verbose]" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-"$SCRIPT_DIR/omarchy-mirror-sync" --upstream "arch.mirror.constant.com/archlinux/" --stage "/mnt/arch-mirror-rc/" --r2 "omarchy:omarchy-mirror-rc"
+
+exec "$SCRIPT_DIR/omarchy-mirror-promote" --from omarchy:omarchy-mirror --to omarchy:omarchy-mirror-rc "$@"
