@@ -5,7 +5,7 @@ Copies server-side inside R2 with strict 4-phase visibility ordering:
   1. Additive package copy (FROM -> TO)
   2. Frozen repository databases and file lists (tmpdir -> TO)
   3. Frozen freshness stamps: lastsync / lastupdate (tmpdir -> TO)
-  4. Prune obsolete files on TO (only after Phase 3 and only if FROM held still)
+  4. Prune obsolete files on TO (only after Phase 3 metadata verification)
 """
 
 import argparse
@@ -168,7 +168,11 @@ def lock_path_for(norm_to):
 @contextmanager
 def target_lock(norm_to):
     lock_path = lock_path_for(norm_to)
-    with open(lock_path, "a+") as fh:
+    try:
+        fh = open(lock_path, "a+")
+    except OSError as exc:
+        raise PromoteError(f"Cannot open lock file {lock_path}: {exc}") from exc
+    with fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -180,7 +184,15 @@ def run_rclone(args, capture=False, verbose=False):
     cmd = ["rclone"] + args
     if verbose and not capture:
         cmd.append("-v")
-    result = subprocess.run(cmd, capture_output=capture, text=True)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=capture,
+            text=True,
+            errors="replace" if capture else None,
+        )
+    except FileNotFoundError as exc:
+        raise PromoteError("rclone is not installed or not in PATH") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip() if capture else f"exit code {result.returncode}"
         raise PromoteError(f"rclone {args[0]} failed: {detail}")
@@ -243,12 +255,12 @@ def stamp_path_for(objects):
 def read_bucket_stamp(remote, objects):
     path = stamp_path_for(objects)
     if path is None:
-        return None, None
+        return None, None, None
     try:
         raw = run_rclone(["cat", f"{remote}/{path}"], capture=True)
-    except PromoteError:
-        return path, None
-    return path, parse_stamp(raw)
+    except PromoteError as exc:
+        return path, None, str(exc)
+    return path, parse_stamp(raw), None
 
 
 def write_path_list(directory, filename, paths):
@@ -258,9 +270,10 @@ def write_path_list(directory, filename, paths):
 
 
 def verify_source_and_target(src, dst, src_objects, dst_objects):
-    src_stamp_path, from_sync = read_bucket_stamp(src, src_objects)
+    src_stamp_path, from_sync, src_err = read_bucket_stamp(src, src_objects)
     if from_sync is None:
-        raise PromoteError(f"Refusing to promote {src}: it has no readable lastsync")
+        detail = f" ({src_err})" if src_err else ""
+        raise PromoteError(f"Refusing to promote {src}: it has no readable lastsync{detail}")
 
     src_dbs = {p: o for p, o in src_objects.items() if is_repo_db(p) and o.size > 0}
     if not any(PurePosixPath(p).name == "core.db" for p in src_dbs):
@@ -273,10 +286,11 @@ def verify_source_and_target(src, dst, src_objects, dst_objects):
             )
 
     if dst_objects:
-        _, to_sync = read_bucket_stamp(dst, dst_objects)
+        _, to_sync, dst_err = read_bucket_stamp(dst, dst_objects)
         if to_sync is None:
+            detail = f" ({dst_err})" if dst_err else ""
             raise PromoteError(
-                f"Refusing to promote {src} over {dst}: {dst} has no readable lastsync to compare with"
+                f"Refusing to promote {src} over {dst}: {dst} has no readable lastsync to compare with{detail}"
             )
         if from_sync < to_sync:
             raise PromoteError(
@@ -285,6 +299,10 @@ def verify_source_and_target(src, dst, src_objects, dst_objects):
             )
 
     return src_stamp_path, from_sync
+
+
+def source_metadata_changed(src, meta_list, snap0):
+    return metadata_fingerprint(list_objects(src, files_from=meta_list)) != snap0
 
 
 def freeze_metadata(src, src_objects, stamp_path, from_sync, snap0, stage_dir, verbose):
@@ -307,8 +325,11 @@ def freeze_metadata(src, src_objects, stamp_path, from_sync, snap0, stage_dir, v
             verbose=verbose,
         )
     except PromoteError:
-        if metadata_fingerprint(list_metadata(src)) != snap0:
-            raise SourceChanged(f"{src} changed while capturing snapshot metadata")
+        try:
+            if source_metadata_changed(src, meta_list, snap0):
+                raise SourceChanged(f"{src} changed while capturing snapshot metadata")
+        except PromoteError:
+            pass
         raise
     for rel in meta_paths:
         local = meta_dir / rel
@@ -319,7 +340,7 @@ def freeze_metadata(src, src_objects, stamp_path, from_sync, snap0, stage_dir, v
             raise SourceChanged(f"{rel} changed size while capturing snapshot metadata")
         if expected.md5 and file_md5(local) != expected.md5:
             raise SourceChanged(f"{rel} changed checksum while capturing snapshot metadata")
-    captured_sync = parse_stamp((meta_dir / stamp_path).read_text())
+    captured_sync = parse_stamp((meta_dir / stamp_path).read_bytes().decode("ascii", errors="replace"))
     if captured_sync != from_sync:
         raise SourceChanged("lastsync changed while capturing snapshot metadata")
     return meta_dir, meta_list
@@ -388,16 +409,19 @@ def promote_once(src, dst, verbose):
                     verbose=verbose,
                 )
             except PromoteError:
-                if (
-                    metadata_fingerprint(list_metadata(src)) != snap0
-                    or source_packages_changed(src, pkg_objects, pkgs_to_copy, stage_dir)
-                ):
-                    raise SourceChanged(f"{src} changed during Phase 1 package copy")
+                try:
+                    if (
+                        source_metadata_changed(src, meta_list, snap0)
+                        or source_packages_changed(src, pkg_objects, pkgs_to_copy, stage_dir)
+                    ):
+                        raise SourceChanged(f"{src} changed during Phase 1 package copy")
+                except PromoteError:
+                    pass
                 raise
 
         # Gate before Phase 2: source metadata must still match snap0 AND every
         # package in snap0 must actually be present on dst.
-        if metadata_fingerprint(list_metadata(src)) != snap0:
+        if source_metadata_changed(src, meta_list, snap0):
             raise SourceChanged(f"{src} changed during Phase 1 package copy")
 
         if not pkgs_to_copy:
@@ -412,11 +436,14 @@ def promote_once(src, dst, verbose):
             if p not in dst_after_p1 or not object_matches(obj, dst_after_p1[p])
         ]
         if missing:
-            if (
-                metadata_fingerprint(list_metadata(src)) != snap0
-                or source_packages_changed(src, pkg_objects, missing, stage_dir)
-            ):
-                raise SourceChanged(f"{src} changed during Phase 1 package copy")
+            try:
+                if (
+                    source_metadata_changed(src, meta_list, snap0)
+                    or source_packages_changed(src, pkg_objects, missing, stage_dir)
+                ):
+                    raise SourceChanged(f"{src} changed during Phase 1 package copy")
+            except PromoteError:
+                pass
             sample = ", ".join(sorted(missing)[:5])
             raise PromoteError(
                 f"Refusing to publish databases on {dst}: {len(missing)} package(s) missing or "
@@ -471,11 +498,8 @@ def promote_once(src, dst, verbose):
                 verbose=verbose,
             )
 
-        # Gate before Phase 4: never prune if source changed mid-flight; also
-        # verify every frozen metadata object landed on dst before pruning.
-        if metadata_fingerprint(list_metadata(src)) != snap0:
-            raise SourceChanged(f"{src} changed during metadata publish; skipping prune")
-
+        # Gate before Phase 4: verify every frozen metadata object landed on dst
+        # before pruning against the frozen snap0 object set.
         dst_meta = list_objects(dst, files_from=meta_list)
         for p, obj in {**index_objects, **stamp_objects}.items():
             if p not in dst_meta or not object_matches(obj, dst_meta[p]):

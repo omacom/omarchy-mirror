@@ -542,5 +542,142 @@ class PromoteTest(unittest.TestCase):
         self.assertEqual(tree_snapshot(rc), before)
 
 
+    def test_phase1_error_is_preserved_when_source_probe_also_fails(self):
+        sub = self.root / "outage"
+        sub.mkdir()
+        edge = self.make_x86_bucket("outage/edge", OCT_20, release=2)
+        rc = self.make_x86_bucket("outage/rc", OCT_7, release=1)
+        wrap_dir = sub / "bin"
+        wrap_dir.mkdir()
+        outage = sub / "outage.flag"
+        real_rclone = shutil.which("rclone")
+        wrapper = wrap_dir / "rclone"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            "import subprocess, sys\n"
+            f"REAL = {real_rclone!r}\n"
+            f"RC = {str(rc)!r}\n"
+            f"OUTAGE = Path({str(outage)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if OUTAGE.exists() and args[:1] == ['lsjson']:\n"
+            "    sys.stderr.write('simulated R2 503 on lsjson\\n')\n"
+            "    sys.exit(1)\n"
+            "if args[:1] == ['copy'] and len(args) > 2 and args[2].endswith(RC):\n"
+            "    OUTAGE.write_text('1')\n"
+            "    sys.stderr.write('simulated R2 503 on copy\\n')\n"
+            "    sys.exit(7)\n"
+            "sys.exit(subprocess.call([REAL] + args))\n"
+        )
+        wrapper.chmod(0o755)
+
+        res = self.promote(edge, rc, env=rclone_env(sub, extra_path=wrap_dir))
+
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("rclone copy failed", res.stderr)
+        self.assertNotIn("rclone lsjson failed", res.stderr)
+
+    def test_source_mutation_during_phase2_still_finishes_phase4_prune_of_frozen_snap0(self):
+        sub = self.root / "phase2_drift"
+        sub.mkdir()
+        edge = self.make_x86_bucket("phase2_drift/edge", OCT_20, release=2)
+        rc = self.make_x86_bucket("phase2_drift/rc", OCT_7, release=1)
+        expected_snap0 = tree_snapshot(edge)
+        wrap_dir = sub / "bin"
+        wrap_dir.mkdir()
+        marker = sub / "mutated"
+        real_rclone = shutil.which("rclone")
+        wrapper = wrap_dir / "rclone"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            "import subprocess, sys\n"
+            f"REAL = {real_rclone!r}\n"
+            f"EDGE = Path({str(edge)!r})\n"
+            f"RC = {str(rc)!r}\n"
+            f"MARKER = Path({str(marker)!r})\n"
+            "args = sys.argv[1:]\n"
+            "status = subprocess.call([REAL] + args)\n"
+            "if status == 0 and args[:1] == ['copy'] and len(args) > 2 and args[2].endswith(RC) and '--files-from-raw' in args and not MARKER.exists():\n"
+            "    fl = args[args.index('--files-from-raw') + 1]\n"
+            "    if fl.endswith('index.files'):\n"
+            "        MARKER.write_text('1')\n"
+            f"        (EDGE / 'lastsync').write_text('{OCT_25}\\n')\n"
+            "        (EDGE / 'core/os/x86_64/core.db').write_text('phase2_drift/edge-core-db-3\\n')\n"
+            "sys.exit(status)\n"
+        )
+        wrapper.chmod(0o755)
+
+        res = self.promote(edge, rc, env=rclone_env(sub, extra_path=wrap_dir))
+
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertTrue(marker.exists())
+        self.assertNotIn("retrying", res.stderr)
+        self.assertEqual(tree_snapshot(rc), expected_snap0)
+        self.assertFalse((rc / "core/os/x86_64/core-pkg-1:1.0-1-x86_64.pkg.tar.zst").exists())
+
+    def test_read_bucket_stamp_surfaces_rclone_cat_error_and_handles_binary_lastsync(self):
+        sub = self.root / "stamp_err"
+        sub.mkdir()
+        edge = self.make_x86_bucket("stamp_err/edge", OCT_20, release=2)
+        rc = self.make_x86_bucket("stamp_err/rc", OCT_7, release=1)
+        wrap_dir = sub / "bin"
+        wrap_dir.mkdir()
+        real_rclone = shutil.which("rclone")
+        wrapper = wrap_dir / "rclone"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            f"REAL = {real_rclone!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['cat']:\n"
+            "    sys.stderr.write('simulated 403 AccessDenied\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(subprocess.call([REAL] + args))\n"
+        )
+        wrapper.chmod(0o755)
+
+        res = self.promote(edge, rc, env=rclone_env(sub, extra_path=wrap_dir))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("simulated 403 AccessDenied", res.stderr)
+
+        # Binary garbage in lastsync must produce a clean PromoteError, not UnicodeDecodeError.
+        edge2 = self.make_x86_bucket("stamp_err/edge_bin", OCT_20, release=2)
+        (edge2 / "lastsync").write_bytes(b"\xff\xfe\x00\n")
+        res2 = self.promote(edge2, rc)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertNotIn("Traceback", res2.stderr)
+        self.assertIn("no readable lastsync", res2.stderr)
+
+    def test_drift_checks_after_freeze_use_files_from_not_full_metadata_scan(self):
+        sub = self.root / "scan_count"
+        sub.mkdir()
+        edge = self.make_x86_bucket("scan_count/edge", OCT_20, release=2)
+        rc = self.make_x86_bucket("scan_count/rc", OCT_7, release=1)
+        wrap_dir = sub / "bin"
+        wrap_dir.mkdir()
+        log_file = sub / "lsjson.log"
+        real_rclone = shutil.which("rclone")
+        wrapper = wrap_dir / "rclone"
+        wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            "import subprocess, sys\n"
+            f"REAL = {real_rclone!r}\n"
+            f"LOG = Path({str(log_file)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['lsjson'] and '--include' in args:\n"
+            "    with LOG.open('a') as fh:\n"
+            "        fh.write(' '.join(args) + '\\n')\n"
+            "sys.exit(subprocess.call([REAL] + args))\n"
+        )
+        wrapper.chmod(0o755)
+
+        res = self.promote(edge, rc, env=rclone_env(sub, extra_path=wrap_dir))
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        meta_scans = log_file.read_text().splitlines()
+        self.assertEqual(len(meta_scans), 1, f"expected 1 pre_meta scan, got {len(meta_scans)}")
+
+
 if __name__ == "__main__":
     unittest.main()
