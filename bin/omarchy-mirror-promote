@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Promote an Omarchy Arch or Arch Linux ARM mirror snapshot between R2 buckets.
+
+Copies server-side inside R2 with strict 4-phase visibility ordering:
+  1. Additive package copy (FROM -> TO)
+  2. Frozen repository databases and file lists (tmpdir -> TO)
+  3. Frozen freshness stamps: lastsync / lastupdate (tmpdir -> TO)
+  4. Prune obsolete files on TO (only after Phase 3 metadata verification)
+"""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+MAX_ATTEMPTS = 3
+FAST_LIST_THRESHOLD = 1000
+STAMP_RE = re.compile(r"^[0-9]+$")
+METADATA_INCLUDES = (
+    "--include", "**/*.db",
+    "--include", "**/*.db.*",
+    "--include", "**/*.files",
+    "--include", "**/*.files.*",
+    "--include", "**/lastsync",
+    "--include", "/lastsync",
+    "--include", "/lastupdate",
+)
+
+
+class PromoteError(Exception):
+    pass
+
+
+class SourceChanged(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class RemoteObject:
+    path: str
+    size: int
+    md5: str
+
+
+def normalize_remote(spec):
+    if not spec or ":" not in spec or any(c in spec for c in ("\n", "\r", "\0")):
+        raise PromoteError(f"Invalid remote:bucket specification: {spec!r}")
+    remote, raw_path = spec.split(":", 1)
+    if not remote or not raw_path:
+        raise PromoteError(f"Both --from and --to must be remote:bucket (got {spec!r})")
+    leading = raw_path.startswith("/")
+    parts = []
+    for part in raw_path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise PromoteError(f"Path traversal is not allowed in {spec!r}")
+        parts.append(part)
+    if not parts:
+        raise PromoteError(f"Both --from and --to must be remote:bucket (got {spec!r})")
+    norm_path = ("/" if leading else "") + "/".join(parts)
+    return remote, norm_path
+
+
+def validate_distinct_remotes(src, dst):
+    src_remote, src_path = normalize_remote(src)
+    dst_remote, dst_path = normalize_remote(dst)
+    if src_remote != dst_remote:
+        return f"{src_remote}:{src_path}", f"{dst_remote}:{dst_path}"
+    src_key = src_path.lstrip("/")
+    dst_key = dst_path.lstrip("/")
+    if src_key == dst_key:
+        raise PromoteError(f"Refusing to promote {src} to {dst}: source and destination are the same")
+    if dst_key.startswith(src_key + "/") or src_key.startswith(dst_key + "/"):
+        raise PromoteError(f"Refusing to promote {src} to {dst}: source and destination overlap")
+    return f"{src_remote}:{src_path}", f"{dst_remote}:{dst_path}"
+
+
+def safe_rel_path(path):
+    if not path or path.startswith("/") or any(c in path for c in ("\n", "\r", "\0")):
+        raise PromoteError(f"Unsafe object path from rclone: {path!r}")
+    if ".." in PurePosixPath(path).parts:
+        raise PromoteError(f"Unsafe object path from rclone: {path!r}")
+    return path
+
+
+def is_stamp(path):
+    return PurePosixPath(path).name == "lastsync" or path == "lastupdate"
+
+
+def is_index(path):
+    if is_stamp(path):
+        return False
+    name = PurePosixPath(path).name
+    if ".pkg.tar." in name:
+        return False
+    return (
+        name.endswith(".db")
+        or ".db." in name
+        or name.endswith(".files")
+        or ".files." in name
+    )
+
+
+def is_repo_db(path):
+    name = PurePosixPath(path).name
+    return name.endswith(".db") and ".pkg.tar." not in name
+
+
+def is_package(path):
+    return not is_stamp(path) and not is_index(path)
+
+
+def object_matches(src, dst):
+    return src.size == dst.size and src.md5 == dst.md5
+
+
+def metadata_fingerprint(objects):
+    return tuple(
+        sorted(
+            (p, obj.size, obj.md5)
+            for p, obj in objects.items()
+            if is_index(p) or is_stamp(p)
+        )
+    )
+
+
+def parse_stamp(raw):
+    text = raw.rstrip("\r\n")
+    if not STAMP_RE.fullmatch(text):
+        return None
+    value = int(text)
+    return value if value > 0 else None
+
+
+def file_md5(path):
+    digest = hashlib.md5()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def lock_path_for(norm_to):
+    if os.path.isdir("/run/lock") and os.access("/run/lock", os.W_OK):
+        lock_dir = Path("/run/lock")
+    else:
+        lock_dir = Path(tempfile.gettempdir())
+    remote, path = norm_to.split(":", 1)
+    lock_key = f"{remote}:{path.lstrip('/')}"
+    digest = hashlib.sha256(lock_key.encode()).hexdigest()[:16]
+    return lock_dir / f"omarchy-mirror-promote-{digest}.lock"
+
+
+@contextmanager
+def target_lock(norm_to):
+    lock_path = lock_path_for(norm_to)
+    try:
+        fh = open(lock_path, "a+")
+    except OSError as exc:
+        raise PromoteError(f"Cannot open lock file {lock_path}: {exc}") from exc
+    with fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PromoteError(f"Refusing to promote to {norm_to}: target is already being promoted")
+        yield
+
+
+def run_rclone(args, capture=False, verbose=False):
+    cmd = ["rclone"] + args
+    if verbose and not capture:
+        cmd.append("-v")
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=capture,
+            text=True,
+            errors="replace" if capture else None,
+        )
+    except FileNotFoundError as exc:
+        raise PromoteError("rclone is not installed or not in PATH") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() if capture else f"exit code {result.returncode}"
+        raise PromoteError(f"rclone {args[0]} failed: {detail}")
+    return result.stdout if capture else ""
+
+
+def list_objects(remote, files_from=None, includes=None):
+    args = [
+        "lsjson",
+        "-R",
+        "--files-only",
+        "--hash",
+        "--hash-type",
+        "md5",
+        "--no-modtime",
+        "--no-mimetype",
+    ]
+    if files_from is not None:
+        args.extend(["--files-from-raw", files_from, "--no-traverse"])
+    else:
+        args.append("--fast-list")
+    if includes:
+        args.extend(includes)
+    args.append(remote)
+    out = run_rclone(args, capture=True)
+    try:
+        entries = json.loads(out)
+    except ValueError as exc:
+        raise PromoteError(f"Malformed JSON listing from {remote}: {exc}") from exc
+    if not isinstance(entries, list):
+        raise PromoteError(f"Unexpected listing type from {remote}")
+    objects = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("IsDir"):
+            continue
+        path = safe_rel_path(entry.get("Path", ""))
+        size = entry.get("Size")
+        if not isinstance(size, int) or size < 0:
+            raise PromoteError(f"Invalid size for {path} in {remote}")
+        hashes = entry.get("Hashes") or {}
+        md5 = hashes.get("md5") or hashes.get("MD5") or ""
+        objects[path] = RemoteObject(path=path, size=size, md5=str(md5).lower())
+    return objects
+
+
+def list_metadata(remote):
+    return list_objects(remote, includes=METADATA_INCLUDES)
+
+
+def stamp_path_for(objects):
+    # Prefer root /lastsync; only fall back to aarch64/core/lastsync when root
+    # /lastsync is absent (older ARM buckets published before root /lastsync).
+    if "lastsync" in objects:
+        return "lastsync"
+    if "aarch64/core/lastsync" in objects:
+        return "aarch64/core/lastsync"
+    return None
+
+
+def read_bucket_stamp(remote, objects):
+    path = stamp_path_for(objects)
+    if path is None:
+        return None, None, None
+    try:
+        raw = run_rclone(["cat", f"{remote}/{path}"], capture=True)
+    except PromoteError as exc:
+        return path, None, str(exc)
+    return path, parse_stamp(raw), None
+
+
+def write_path_list(directory, filename, paths):
+    list_path = Path(directory) / filename
+    list_path.write_text("\n".join(paths) + "\n")
+    return str(list_path)
+
+
+def verify_source_and_target(src, dst, src_objects, dst_objects):
+    src_stamp_path, from_sync, src_err = read_bucket_stamp(src, src_objects)
+    if from_sync is None:
+        detail = f" ({src_err})" if src_err else ""
+        raise PromoteError(f"Refusing to promote {src}: it has no readable lastsync{detail}")
+
+    src_dbs = {p: o for p, o in src_objects.items() if is_repo_db(p) and o.size > 0}
+    if not any(PurePosixPath(p).name == "core.db" for p in src_dbs):
+        raise PromoteError(f"Refusing to promote {src}: it has no non-empty core.db")
+
+    for p in sorted(dst_objects):
+        if is_repo_db(p) and p not in src_dbs:
+            raise PromoteError(
+                f"Refusing to promote {src} over {dst}: {src} has no non-empty {p}, which {dst} serves"
+            )
+
+    if dst_objects:
+        _, to_sync, dst_err = read_bucket_stamp(dst, dst_objects)
+        if to_sync is None:
+            detail = f" ({dst_err})" if dst_err else ""
+            raise PromoteError(
+                f"Refusing to promote {src} over {dst}: {dst} has no readable lastsync to compare with{detail}"
+            )
+        if from_sync < to_sync:
+            raise PromoteError(
+                f"Refusing to promote {src} over {dst}: {dst} serves a newer snapshot ({to_sync}) "
+                f"than {src} ({from_sync}); copying would move its machines back"
+            )
+
+    return src_stamp_path, from_sync
+
+
+def source_metadata_changed(src, meta_list, snap0):
+    return metadata_fingerprint(list_objects(src, files_from=meta_list)) != snap0
+
+
+def freeze_metadata(src, src_objects, stamp_path, from_sync, snap0, stage_dir, verbose):
+    meta_paths = sorted(p for p in src_objects if is_index(p) or is_stamp(p))
+    meta_list = write_path_list(stage_dir, "meta.files", meta_paths)
+    meta_dir = Path(stage_dir) / "meta"
+    meta_dir.mkdir()
+    try:
+        run_rclone(
+            [
+                "copy",
+                src,
+                str(meta_dir),
+                "--files-from-raw",
+                meta_list,
+                "--no-traverse",
+                "--transfers=16",
+                "--checkers=16",
+            ],
+            verbose=verbose,
+        )
+    except PromoteError:
+        try:
+            if source_metadata_changed(src, meta_list, snap0):
+                raise SourceChanged(f"{src} changed while capturing snapshot metadata")
+        except PromoteError:
+            pass
+        raise
+    for rel in meta_paths:
+        local = meta_dir / rel
+        if not local.is_file():
+            raise SourceChanged(f"{rel} vanished while capturing snapshot metadata")
+        expected = src_objects[rel]
+        if local.stat().st_size != expected.size:
+            raise SourceChanged(f"{rel} changed size while capturing snapshot metadata")
+        if expected.md5 and file_md5(local) != expected.md5:
+            raise SourceChanged(f"{rel} changed checksum while capturing snapshot metadata")
+    captured_sync = parse_stamp((meta_dir / stamp_path).read_bytes().decode("ascii", errors="replace"))
+    if captured_sync != from_sync:
+        raise SourceChanged("lastsync changed while capturing snapshot metadata")
+    return meta_dir, meta_list
+
+
+def source_packages_changed(src, expected_objects, paths, stage_dir):
+    if len(paths) <= FAST_LIST_THRESHOLD:
+        check_list = write_path_list(stage_dir, "src-check.files", paths)
+        current = list_objects(src, files_from=check_list)
+    else:
+        current = list_objects(src)
+    return any(
+        p not in current or not object_matches(expected_objects[p], current[p])
+        for p in paths
+    )
+
+
+def promote_once(src, dst, verbose):
+    try:
+        pre_meta = metadata_fingerprint(list_metadata(src))
+        src_objects = list_objects(src)
+    except PromoteError as exc:
+        raise PromoteError(f"Refusing to promote {src}: {src} cannot be listed ({exc})") from exc
+    snap0 = metadata_fingerprint(src_objects)
+    if snap0 != pre_meta:
+        raise SourceChanged(f"{src} changed while listing source snapshot")
+    try:
+        dst_objects = list_objects(dst)
+    except PromoteError as exc:
+        raise PromoteError(f"Refusing to promote {src} over {dst}: {dst} cannot be listed ({exc})") from exc
+
+    stamp_path, from_sync = verify_source_and_target(src, dst, src_objects, dst_objects)
+    pkg_objects = {p: o for p, o in src_objects.items() if is_package(p)}
+    index_objects = {p: o for p, o in src_objects.items() if is_index(p)}
+    stamp_objects = {p: o for p, o in src_objects.items() if is_stamp(p)}
+
+    with tempfile.TemporaryDirectory(prefix="omarchy-mirror-promote-") as stage_dir:
+        meta_dir, meta_list = freeze_metadata(
+            src, src_objects, stamp_path, from_sync, snap0, stage_dir, verbose
+        )
+
+        # Phase 1: Additive package copy (server-side inside R2)
+        pkgs_to_copy = sorted(
+            p for p, obj in pkg_objects.items()
+            if p not in dst_objects or not object_matches(obj, dst_objects[p])
+        )
+        pkg_list = None
+        if pkgs_to_copy:
+            print(f"Phase 1/4: Copy {len(pkgs_to_copy)} package file(s) from {src} to {dst}")
+            pkg_list = write_path_list(stage_dir, "pkgs.files", pkgs_to_copy)
+            list_flag = "--fast-list" if len(pkgs_to_copy) > FAST_LIST_THRESHOLD else "--no-traverse"
+            try:
+                run_rclone(
+                    [
+                        "copy",
+                        src,
+                        dst,
+                        "--files-from-raw",
+                        pkg_list,
+                        list_flag,
+                        "--checksum",
+                        "--transfers=256",
+                        "--checkers=64",
+                        "--s3-no-head",
+                    ],
+                    verbose=verbose,
+                )
+            except PromoteError:
+                try:
+                    if (
+                        source_metadata_changed(src, meta_list, snap0)
+                        or source_packages_changed(src, pkg_objects, pkgs_to_copy, stage_dir)
+                    ):
+                        raise SourceChanged(f"{src} changed during Phase 1 package copy")
+                except PromoteError:
+                    pass
+                raise
+
+        # Gate before Phase 2: source metadata must still match snap0 AND every
+        # package in snap0 must actually be present on dst.
+        if source_metadata_changed(src, meta_list, snap0):
+            raise SourceChanged(f"{src} changed during Phase 1 package copy")
+
+        if not pkgs_to_copy:
+            dst_after_p1 = dst_objects
+        elif len(pkgs_to_copy) <= FAST_LIST_THRESHOLD:
+            dst_after_p1 = {**dst_objects, **list_objects(dst, files_from=pkg_list)}
+        else:
+            dst_after_p1 = list_objects(dst)
+
+        missing = [
+            p for p, obj in pkg_objects.items()
+            if p not in dst_after_p1 or not object_matches(obj, dst_after_p1[p])
+        ]
+        if missing:
+            try:
+                if (
+                    source_metadata_changed(src, meta_list, snap0)
+                    or source_packages_changed(src, pkg_objects, missing, stage_dir)
+                ):
+                    raise SourceChanged(f"{src} changed during Phase 1 package copy")
+            except PromoteError:
+                pass
+            sample = ", ".join(sorted(missing)[:5])
+            raise PromoteError(
+                f"Refusing to publish databases on {dst}: {len(missing)} package(s) missing or "
+                f"mismatched after Phase 1 ({sample})"
+            )
+
+        # Phase 2: Publish frozen DBs/files from local snapshot (immune to live source drift)
+        index_to_copy = sorted(
+            p for p, obj in index_objects.items()
+            if p not in dst_after_p1 or not object_matches(obj, dst_after_p1[p])
+        )
+        if index_to_copy:
+            print(f"Phase 2/4: Publish {len(index_to_copy)} database/file index(es) to {dst}")
+            index_list = write_path_list(stage_dir, "index.files", index_to_copy)
+            run_rclone(
+                [
+                    "copy",
+                    str(meta_dir),
+                    dst,
+                    "--files-from-raw",
+                    index_list,
+                    "--no-traverse",
+                    "--checksum",
+                    "--transfers=16",
+                    "--checkers=16",
+                    "--s3-no-head",
+                ],
+                verbose=verbose,
+            )
+
+        # Phase 3: Publish frozen freshness stamps (lastsync / lastupdate)
+        stamps_to_copy = sorted(
+            p for p, obj in stamp_objects.items()
+            if p not in dst_after_p1 or not object_matches(obj, dst_after_p1[p])
+        )
+        if stamps_to_copy:
+            print(f"Phase 3/4: Publish {len(stamps_to_copy)} freshness stamp(s) to {dst}")
+            stamp_list = write_path_list(stage_dir, "stamps.files", stamps_to_copy)
+            run_rclone(
+                [
+                    "copy",
+                    str(meta_dir),
+                    dst,
+                    "--files-from-raw",
+                    stamp_list,
+                    "--no-traverse",
+                    "--checksum",
+                    "--transfers=16",
+                    "--checkers=16",
+                    "--s3-no-head",
+                ],
+                verbose=verbose,
+            )
+
+        # Gate before Phase 4: verify every frozen metadata object landed on dst
+        # before pruning against the frozen snap0 object set.
+        dst_meta = list_objects(dst, files_from=meta_list)
+        for p, obj in {**index_objects, **stamp_objects}.items():
+            if p not in dst_meta or not object_matches(obj, dst_meta[p]):
+                raise PromoteError(f"Refusing to prune {dst}: metadata file {p} did not verify on destination")
+
+        # Phase 4: Prune only paths absent from the frozen snap0 object set
+        obsolete = sorted(set(dst_after_p1.keys()) - set(src_objects.keys()))
+        if obsolete:
+            print(f"Phase 4/4: Prune {len(obsolete)} obsolete file(s) on {dst}")
+            delete_list = write_path_list(stage_dir, "delete.files", obsolete)
+            list_flag = "--fast-list" if len(obsolete) > FAST_LIST_THRESHOLD else "--no-traverse"
+            run_rclone(
+                [
+                    "delete",
+                    dst,
+                    "--files-from-raw",
+                    delete_list,
+                    list_flag,
+                    "--checkers=64",
+                ],
+                verbose=verbose,
+            )
+
+    return from_sync
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Promote an Omarchy mirror snapshot between R2 buckets."
+    )
+    parser.add_argument("--from", dest="source", required=True, help="Source remote:bucket")
+    parser.add_argument("--to", dest="target", required=True, help="Destination remote:bucket")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose rclone output")
+    args = parser.parse_args(argv)
+
+    started = time.monotonic()
+    try:
+        src, dst = validate_distinct_remotes(args.source, args.target)
+        with target_lock(dst):
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                try:
+                    synced = promote_once(src, dst, args.verbose)
+                    elapsed = int(time.monotonic() - started)
+                    print(f"Promoted {src} to {dst} (lastsync {synced}) in {elapsed}s")
+                    return 0
+                except SourceChanged as exc:
+                    if attempt == MAX_ATTEMPTS:
+                        raise PromoteError(
+                            f"Gave up after {MAX_ATTEMPTS} attempts: {exc}; run this again"
+                        ) from exc
+                    print(
+                        f"{exc}; retrying ({attempt}/{MAX_ATTEMPTS})",
+                        file=sys.stderr,
+                    )
+    except PromoteError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

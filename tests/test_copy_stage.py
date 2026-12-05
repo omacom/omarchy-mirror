@@ -174,7 +174,7 @@ class CopyStageTest(unittest.TestCase):
     def test_the_release_day_copy_goes_from_rc_to_stable(self):
         stable_from_rc = (BIN / "omarchy-mirror-sync-stable-from-rc").read_text()
 
-        self.assertIn("--from /mnt/arch-mirror-rc/ --to /mnt/arch-mirror-stable/ --r2 omarchy:omarchy-mirror-stable", stable_from_rc)
+        self.assertIn("--from omarchy:omarchy-mirror-rc --to omarchy:omarchy-mirror-stable", stable_from_rc)
 
     def test_nothing_stages_stable_from_upstream(self):
         # Stable only ever takes rc's snapshot; a sync from upstream is how it

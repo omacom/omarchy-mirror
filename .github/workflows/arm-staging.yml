@@ -6,7 +6,10 @@ on:
       - bin/omarchy-mirror-stage-arm
       - bin/omarchy-mirror-sync-arm
       - bin/omarchy-mirror-upload-arm
+      - bin/omarchy-mirror-promote
       - bin/omarchy-mirror-promote-arm
+      - bin/omarchy-mirror-sync-rc
+      - bin/omarchy-mirror-sync-stable-from-rc
       - bin/omarchy-mirror-copy-stage
       - bin/omarchy-mirror-upload
       - tests/**
@@ -16,7 +19,10 @@ on:
       - bin/omarchy-mirror-stage-arm
       - bin/omarchy-mirror-sync-arm
       - bin/omarchy-mirror-upload-arm
+      - bin/omarchy-mirror-promote
       - bin/omarchy-mirror-promote-arm
+      - bin/omarchy-mirror-sync-rc
+      - bin/omarchy-mirror-sync-stable-from-rc
       - bin/omarchy-mirror-copy-stage
       - bin/omarchy-mirror-upload
       - tests/**

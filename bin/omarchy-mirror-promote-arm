@@ -1,8 +1,7 @@
 #!/bin/bash
 
-# Copy one ARM mirror bucket onto another without going back to upstream:
-# edge to rc when a release candidate is cut, rc to stable on release day.
-# Both buckets are on the same R2 account, so the copies happen server-side.
+# Thin wrapper kept for existing callers; omarchy-mirror-promote handles both
+# x86_64 and aarch64 buckets server-side in R2.
 #
 #   omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm --to omarchy:omarchy-mirror-arm-rc
 #   omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm-rc --to omarchy:omarchy-mirror-arm-stable
@@ -11,84 +10,4 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-while [[ $# -gt 0 ]]; do
-  case $1 in
-  --from)
-    FROM="$2"
-    shift 2
-    ;;
-  --to)
-    TO="$2"
-    shift 2
-    ;;
-  *)
-    echo "Unknown option: $1"
-    echo "Usage: $0 --from R2 --to R2"
-    exit 1
-    ;;
-  esac
-done
-
-: "${FROM:?--from is required}" "${TO:?--to is required}"
-if [[ $FROM != *:* || $TO != *:* ]]; then
-  echo "Both --from and --to must be remote:bucket" >&2
-  exit 1
-fi
-
-# The snapshot a bucket serves: its lastsync stamp, or, in one last published
-# before the mirror had that, its [core]'s, which every full sync stamps with the
-# same run.
-snapshot() {
-  local stamp
-  stamp=$(rclone cat "$1/lastsync" 2>/dev/null) || stamp=""
-  [[ -n $stamp ]] || stamp=$(rclone cat "$1/aarch64/core/lastsync" 2>/dev/null) || return 1
-  stamp=${stamp%%$'\n'*}
-  [[ $stamp =~ ^[0-9]+$ ]] && echo "$stamp"
-}
-
-# Snapshots only move forward: a promote that would serve the destination's
-# machines an older snapshot than they have is refused, as on x86_64
-# (omarchy-mirror-copy-stage).
-if ! from_sync=$(snapshot "$FROM"); then
-  echo "Refusing to promote $FROM: it has no readable lastsync" >&2
-  exit 1
-fi
-if to_sync=$(snapshot "$TO"); then
-  if ((to_sync > from_sync)); then
-    echo "Refusing to promote $FROM over $TO: $TO serves a newer snapshot ($to_sync) than $FROM ($from_sync); copying would move its machines back" >&2
-    exit 1
-  fi
-elif ! listing=$(rclone lsf "$TO" --max-depth 1 2>/dev/null); then
-  # Unreadable is not empty: a read that failed must not let the copy through.
-  echo "Refusing to promote $FROM over $TO: $TO cannot be listed" >&2
-  exit 1
-elif [[ -n $listing ]]; then
-  echo "Refusing to promote $FROM over $TO: $TO has no readable lastsync to compare with" >&2
-  exit 1
-fi
-
-# The source may be published to while it is being copied, which could leave
-# the destination with newer databases than packages. Copy again until the
-# source's databases are the same before and after.
-databases() {
-  rclone md5sum "$FROM" --fast-list --include '**/*.db' --include '**/*.files' | sort
-}
-
-for attempt in 1 2 3; do
-  before=$(databases)
-  if [[ -z $before ]]; then
-    echo "Refusing to promote $FROM: it has no databases" >&2
-    exit 1
-  fi
-
-  "$SCRIPT_DIR/omarchy-mirror-upload-arm" --stage "$FROM" --r2 "$TO"
-
-  if [[ $(databases) == "$before" ]]; then
-    echo "Promoted $FROM to $TO"
-    exit 0
-  fi
-  echo "$FROM changed during the copy; copying again ($attempt/3)"
-done
-
-echo "Gave up: $FROM kept changing. $TO may be inconsistent; run this again" >&2
-exit 1
+exec "$SCRIPT_DIR/omarchy-mirror-promote" "$@"

@@ -1,13 +1,15 @@
 #!/bin/bash
 
-# Publish the rc snapshot the release was tested against as
-# stable. Copy the rc stage over the stable stage, then upload that as it is.
-# Stable never syncs from upstream, which would publish today's Arch instead;
-# only the upload step runs here. lastsync comes along from rc, so stable
-# reports the snapshot it now serves.
+# Publish the tested x86_64 rc snapshot as stable server-side in R2.
+# Stable never syncs from upstream Arch.
 
 set -euo pipefail
 
+if [[ $# -gt 1 || ($# -eq 1 && $1 != "--verbose") ]]; then
+  echo "Usage: $0 [--verbose]" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-exec "$SCRIPT_DIR/omarchy-mirror-copy-stage" --from /mnt/arch-mirror-rc/ --to /mnt/arch-mirror-stable/ --r2 omarchy:omarchy-mirror-stable
+exec "$SCRIPT_DIR/omarchy-mirror-promote" --from omarchy:omarchy-mirror-rc --to omarchy:omarchy-mirror-stable "$@"
