@@ -85,6 +85,11 @@ class StageTest(unittest.TestCase):
         self.assertIn("--filter=hide .*", self.args())
         self.assertFalse(any(a.startswith("--exclude=.") for a in self.args()), self.args())
 
+    def test_uses_whole_file_transfers(self):
+        self.stage_with_rsync(0)
+
+        self.assertIn("--whole-file", self.args())
+
 
 class SyncTest(unittest.TestCase):
     def setUp(self):

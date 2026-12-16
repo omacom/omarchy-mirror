@@ -5,7 +5,6 @@
 set -euo pipefail
 
 # Default values
-VERBOSE_RSYNC=""
 VERBOSE_RCLONE=""
 
 while [[ $# -gt 0 ]]; do
@@ -19,7 +18,6 @@ while [[ $# -gt 0 ]]; do
     shift 2
     ;;
   --verbose)
-    VERBOSE_RSYNC="-v"
     VERBOSE_RCLONE="-vv"
     shift
     ;;
@@ -39,37 +37,42 @@ if [[ ! -s ${STAGE%/}/lastsync ]]; then
   exit 1
 fi
 
+# Bulk passes list the bucket once per call (--fast-list) rather than HEADing
+# 67,000 staged files, and use 16 MiB multipart uploads capped at 4 GiB peak
+# buffer memory (64 transfers x 4 parts x 16 MiB).
+BULK_FLAGS=(--fast-list --s3-no-head --s3-no-check-bucket
+  --transfers=64 --checkers=128
+  --s3-chunk-size=16M --s3-upload-concurrency=4)
+
 # 1) Add/refresh packages only (no deletes)
 echo "Upload packages from stage to R2 (additive)"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]}" \
   --ignore-existing \
-  --transfers=16 --checkers=128 \
   --exclude '**/*.db*' --exclude '**/*.files*' --exclude '/lastsync' --exclude '/lastupdate'
 
 # 1b) Re-check .sig files (tiny, so checksum comparison is cheap)
 echo "Ensure all .sig files are correct on R2"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]}" \
   --checksum \
-  --transfers=16 --checkers=128 \
   --include '**/*.sig'
 
-# 2) Publish db/files, now that every package they name is there
+# 2) Publish db/files, now that every package they name is there (~66 files,
+# so --no-traverse avoids a full-bucket listing; --checksum matches ARM)
 echo "Upload db/files from stage to R2"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
-  --transfers=4 \
+rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} --no-traverse --checksum --s3-no-head --s3-no-check-bucket \
+  --transfers=16 --checkers=64 \
   --include '**/*.db*' --include '**/*.files*'
 
 # 2b) The freshness stamps go up on their own, last. A stamp says which
 # snapshot is served, so it must never arrive before the databases.
 echo "Upload lastsync/lastupdate from stage to R2"
-rclone copy "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} --no-traverse --max-depth 1 --checksum --s3-no-head --s3-no-check-bucket \
   --include '/lastsync' --include '/lastupdate'
 
 # 3) Prune anything no longer present upstream (safe after DB update)
 echo "Prune removed packages on R2"
-rclone sync "$STAGE" "$R2" $VERBOSE_RCLONE --fast-list --s3-no-head \
+rclone sync "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]}" \
   --size-only --no-update-modtime \
-  --checkers=128 --transfers=16 \
   --exclude '**/*.db*' --exclude '**/*.files*' --exclude '/lastsync' --exclude '/lastupdate'
 
 echo "Finished uploading Omarchy mirror in ${SECONDS}s"

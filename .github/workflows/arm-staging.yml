@@ -11,6 +11,8 @@ on:
       - bin/omarchy-mirror-sync-rc
       - bin/omarchy-mirror-sync-stable-from-rc
       - bin/omarchy-mirror-copy-stage
+      - bin/omarchy-mirror-stage
+      - bin/omarchy-mirror-sync
       - bin/omarchy-mirror-upload
       - tests/**
       - .github/workflows/arm-staging.yml
@@ -24,6 +26,8 @@ on:
       - bin/omarchy-mirror-sync-rc
       - bin/omarchy-mirror-sync-stable-from-rc
       - bin/omarchy-mirror-copy-stage
+      - bin/omarchy-mirror-stage
+      - bin/omarchy-mirror-sync
       - bin/omarchy-mirror-upload
       - tests/**
       - .github/workflows/arm-staging.yml
