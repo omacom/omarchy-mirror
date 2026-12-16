@@ -50,7 +50,7 @@ fi
 # starts with a dot (none of 66,122 upstream entries on 25 Nov 2026), so they
 # are hidden. A hide works on the sender's side only, so --delete-delay still
 # removes a dot file left in the stage, such as an interrupted run's .~tmp~.
-rsync -rlptH $VERBOSE_RSYNC --safe-links --delete-delay --delay-updates --copy-links \
+rsync -rlptH --whole-file $VERBOSE_RSYNC --safe-links --delete-delay --delay-updates --copy-links \
   --filter='hide .*' --exclude='/lastsync' "rsync://$UPSTREAM" "$STAGE"
 
 # Mark freshness
