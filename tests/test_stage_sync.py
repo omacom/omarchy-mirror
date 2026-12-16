@@ -230,6 +230,34 @@ class StageWithRsyncTest(unittest.TestCase):
         stamp = (self.stage / "lastsync").read_text().strip()
         self.assertNotIn(stamp, ("1999999999", "1700000000"))
 
+    def test_hides_pool_iso_images_and_wsl_while_dereferencing_repo_symlinks(self):
+        repo = "core/os/x86_64"
+        self.write(self.up, "pool/packages/glibc-2.43-1-x86_64.pkg.tar.zst", "glibc-bytes")
+        self.write(self.up, f"{repo}/core.db", "core-db")
+        link = self.up / f"{repo}/glibc-2.43-1-x86_64.pkg.tar.zst"
+        link.symlink_to("../../../pool/packages/glibc-2.43-1-x86_64.pkg.tar.zst")
+        self.write(self.up, "iso/2026.12.01/archlinux.iso", "iso-bytes")
+        self.write(self.up, "images/latest/arch.qcow2", "img-bytes")
+        self.write(self.up, "wsl/latest/arch.wsl", "wsl-bytes")
+
+        # Existing copies from before the hide filters must also be deleted.
+        for stale in ("pool/packages/old.pkg.tar.zst", "iso/old.iso", "images/old.qcow2", "wsl/old.wsl"):
+            self.write(self.stage, stale, "stale")
+
+        result = subprocess.run(
+            [str(BIN / "omarchy-mirror-stage"), "--upstream", f"127.0.0.1:{self.port}/archlinux/",
+             "--stage", f"{self.stage}/"],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pkg = self.stage / f"{repo}/glibc-2.43-1-x86_64.pkg.tar.zst"
+        self.assertTrue(pkg.is_file() and not pkg.is_symlink())
+        self.assertEqual(pkg.read_text(), "glibc-bytes")
+        for dropped in ("pool", "iso", "images", "wsl"):
+            self.assertFalse((self.stage / dropped).exists(), f"{dropped} should not be staged")
+
 
 if __name__ == "__main__":
     unittest.main()
