@@ -9,9 +9,10 @@ set -euo pipefail
 apt-get install -y rsync python3 curl vim
 
 # Debian and Ubuntu package an rclone that is years old.
-curl -fsSL -o /tmp/rclone.deb https://downloads.rclone.org/rclone-current-linux-amd64.deb
-apt-get install -y /tmp/rclone.deb
-rm -f /tmp/rclone.deb
+RCLONE_TMP="$(mktemp -d)"
+trap 'rm -rf -- "$RCLONE_TMP"' EXIT
+curl -fsSL -o "$RCLONE_TMP/rclone.deb" https://downloads.rclone.org/rclone-current-linux-amd64.deb
+apt-get install -y "$RCLONE_TMP/rclone.deb"
 
 mkdir -p /etc/omarchy-mirror
 chmod 700 /etc/omarchy-mirror
