@@ -149,6 +149,86 @@ class WrapperContractTest(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, f"{name} accepted --from override")
 
+    def test_x86_wrappers_load_env_file_only_when_caller_env_unset(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "omarchy-mirror-promote"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "printf 'KEY=%s|CFG=%s|ARGS=%s\\n' "
+            "\"${RCLONE_CONFIG_OMARCHY_ACCESS_KEY_ID:-}\" "
+            "\"${RCLONE_CONFIG:-}\" \"$*\"\n"
+        )
+        stub.chmod(0o755)
+        env_file = root / "r2-x86.env"
+        env_file.write_text("RCLONE_CONFIG_OMARCHY_ACCESS_KEY_ID=from-file\n")
+
+        for name in ("omarchy-mirror-sync-rc", "omarchy-mirror-sync-stable-from-rc"):
+            wrapper = bin_dir / name
+            shutil.copy2(BIN / name, wrapper)
+
+            res = subprocess.run(
+                [str(wrapper)],
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "OMARCHY_MIRROR_X86_ENV": str(env_file)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("KEY=from-file|", res.stdout, name)
+
+            res = subprocess.run(
+                [str(wrapper)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "OMARCHY_MIRROR_X86_ENV": str(env_file),
+                    "RCLONE_CONFIG_OMARCHY_ACCESS_KEY_ID": "from-caller",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("KEY=from-caller|", res.stdout, name)
+
+            res = subprocess.run(
+                [str(wrapper)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "OMARCHY_MIRROR_X86_ENV": str(env_file),
+                    "RCLONE_CONFIG": "/tmp/custom.conf",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("KEY=|CFG=/tmp/custom.conf|", res.stdout, name)
+
+            res = subprocess.run(
+                [str(wrapper)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "OMARCHY_MIRROR_X86_ENV": str(env_file),
+                    "RCLONE_CONFIG_OMARCHY_TYPE": "local",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("KEY=|CFG=|", res.stdout, name)
+
+    def test_x86_service_and_setup_use_isolated_env_and_mount_guard(self):
+        repo_root = BIN.parent
+        unit = (repo_root / "config/omarchy-mirror-sync.service").read_text()
+        self.assertIn("RequiresMountsFor=/mnt/arch-mirror", unit)
+        self.assertIn("EnvironmentFile=-/etc/omarchy-mirror/r2-x86.env", unit)
+
+        setup = (repo_root / "bin/setup").read_text()
+        self.assertNotIn("*mirror*", setup)
+        self.assertNotIn("rclone.conf", setup)
+        self.assertIn("/etc/omarchy-mirror/r2-x86.env", setup)
+        self.assertFalse((repo_root / "config/rclone.conf").exists())
+
 
 @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
 class PromoteTest(unittest.TestCase):
