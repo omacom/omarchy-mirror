@@ -1,14 +1,24 @@
 #!/bin/bash
 
-# Meant to be run as root on an Ubuntu machine
+# Meant to be run as root on an Ubuntu machine, from /root/omarchy-mirror.
+# Sets up the x86_64 Arch mirror only; bin/setup-arm is the ARM one.
+
+set -euo pipefail
 
 # General dependencies
-apt install rclone vim
+apt-get install -y rsync python3 curl vim
 
-# Setup rclone (insert real values)
-mkdir -p ~/.config/rclone
-cp /root/omarchy-mirror/config/rclone.conf ~/.config/rclone/rclone.conf
-echo "You must insert credentials manually in ~/.config/rclone/rclone.conf"
+# Debian and Ubuntu package an rclone that is years old.
+RCLONE_TMP="$(mktemp -d)"
+trap 'rm -rf -- "$RCLONE_TMP"' EXIT
+curl -fsSL -o "$RCLONE_TMP/rclone.deb" https://downloads.rclone.org/rclone-current-linux-amd64.deb
+apt-get install -y "$RCLONE_TMP/rclone.deb"
+
+mkdir -p /etc/omarchy-mirror
+chmod 700 /etc/omarchy-mirror
+if [[ ! -f /etc/omarchy-mirror/r2-x86.env ]]; then
+  echo "You must create /etc/omarchy-mirror/r2-x86.env (mode 600) with the RCLONE_CONFIG_OMARCHY_* values"
+fi
 
 # Stable changes only on release day (omarchy-mirror-sync-stable-from-rc), so
 # remove the monthly timers that used to re-stage and upload it from upstream.
@@ -18,7 +28,7 @@ for unit in omarchy-mirror-stage-stable omarchy-mirror-upload-stable omarchy-mir
   rm -f "/etc/systemd/system/$unit.timer" "/etc/systemd/system/$unit.service"
 done
 
-# Install hourly mirror service
-cp /root/omarchy-mirror/config/*mirror* /etc/systemd/system/
+# Install hourly x86_64 mirror service
+cp /root/omarchy-mirror/config/omarchy-mirror-sync.service /root/omarchy-mirror/config/omarchy-mirror-sync.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now omarchy-mirror-sync.timer

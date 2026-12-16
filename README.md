@@ -24,6 +24,18 @@ bin/omarchy-mirror-sync-rc
 bin/omarchy-mirror-sync-stable-from-rc
 ```
 
+`bin/setup` installs the x86_64 dependencies (current `rclone` from rclone.org) and hourly timer without touching the ARM units. R2 credentials live in `/etc/omarchy-mirror/r2-x86.env` (mode 600) as `RCLONE_CONFIG_OMARCHY_*` variables (plus `RCLONE_CONFIG_OMARCHY_NO_CHECK_BUCKET=true` for a bucket-scoped token); `omarchy-mirror-sync.service`, `bin/omarchy-mirror-sync-rc` and `bin/omarchy-mirror-sync-stable-from-rc` load it automatically; export it first (`set -a; . /etc/omarchy-mirror/r2-x86.env; set +a`) before calling `bin/omarchy-mirror-promote` directly (such as a `stable` to `rc` repair).
+
+```sh
+# /etc/omarchy-mirror/r2-x86.env (mode 600)
+RCLONE_CONFIG_OMARCHY_TYPE=s3
+RCLONE_CONFIG_OMARCHY_PROVIDER=Cloudflare
+RCLONE_CONFIG_OMARCHY_ACCESS_KEY_ID=<access-key-id>
+RCLONE_CONFIG_OMARCHY_SECRET_ACCESS_KEY=<secret-access-key>
+RCLONE_CONFIG_OMARCHY_ENDPOINT=https://220c20627547d8661d630c98a00a79aa.r2.cloudflarestorage.com
+RCLONE_CONFIG_OMARCHY_NO_CHECK_BUCKET=true
+```
+
 Snapshots only move forward, from edge to rc to stable; neither rc nor stable ever syncs from upstream. A patch release candidate leaves the mirrors alone: since the last release, rc and stable serve the same snapshot. Every promotion refuses to move a destination bucket to an older snapshot than it serves, to overwrite a populated bucket without a readable `lastsync`, or to drop a repository database the destination currently serves.
 
 Promote the mirror before the packages. `stable-mirror.omarchy.org/lastsync` matches `rc-mirror.omarchy.org/lastsync` once the copy is up, and only then should stable packages be promoted. Stable packages built against the new snapshot would otherwise reach machines that still get the old one.

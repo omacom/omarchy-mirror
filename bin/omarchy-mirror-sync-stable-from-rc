@@ -10,6 +10,14 @@ if [[ $# -gt 1 || ($# -eq 1 && $1 != "--verbose") ]]; then
   exit 1
 fi
 
+ENV_FILE="${OMARCHY_MIRROR_X86_ENV:-/etc/omarchy-mirror/r2-x86.env}"
+if [[ -z "${RCLONE_CONFIG:-}" && -z "${RCLONE_CONFIG_OMARCHY_TYPE:-}" && -z "${RCLONE_CONFIG_OMARCHY_ACCESS_KEY_ID:-}" && -r "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck source=/dev/null
+  . "$ENV_FILE"
+  set +a
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 exec "$SCRIPT_DIR/omarchy-mirror-promote" --from omarchy:omarchy-mirror-rc --to omarchy:omarchy-mirror-stable "$@"

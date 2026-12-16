@@ -1,8 +1,12 @@
 [Unit]
 Description=Omarchy Arch Mirror Sync
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/arch-mirror
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/omarchy-mirror/r2-x86.env
 ExecStart=/root/omarchy-mirror/bin/omarchy-mirror-sync --upstream "arch.mirror.constant.com/archlinux/" --stage "/mnt/arch-mirror/" --r2 "omarchy:omarchy-mirror"
 Nice=10
 IOSchedulingClass=best-effort
