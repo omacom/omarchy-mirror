@@ -50,10 +50,12 @@ rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]
   --ignore-existing \
   --exclude '**/*.db*' --exclude '**/*.files*' --exclude '/lastsync' --exclude '/lastupdate'
 
-# 1b) Re-check .sig files (tiny, so checksum comparison is cheap)
+# 1b) Re-check package .sig files (tiny, so checksum comparison is cheap);
+# database and file-list signatures wait for step 2 with their databases.
 echo "Ensure all .sig files are correct on R2"
 rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]}" \
   --checksum \
+  --exclude '**/*.db*' --exclude '**/*.files*' \
   --include '**/*.sig'
 
 # 2) Publish db/files, now that every package they name is there (~66 files,

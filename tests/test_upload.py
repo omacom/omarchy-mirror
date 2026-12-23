@@ -117,6 +117,17 @@ class UploadTest(unittest.TestCase):
             self.assertIn("--s3-no-check-bucket", line)
         self.assertIn("--max-depth 1", stamp_line)
 
+    def test_sig_pass_excludes_database_and_files_signatures(self):
+        result = self.upload(failing_step="never")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sig_line = self.lines()[1]
+        db_exclude = sig_line.index("--exclude **/*.db*")
+        files_exclude = sig_line.index("--exclude **/*.files*")
+        sig_include = sig_line.index("--include **/*.sig")
+        self.assertLess(db_exclude, sig_include)
+        self.assertLess(files_exclude, sig_include)
+
 
 @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
 class UploadWithRcloneTest(unittest.TestCase):
