@@ -78,7 +78,7 @@ class UploadTest(unittest.TestCase):
         # them out: by excluding them, or by including only other files.
         self.assertIn("--include /lastupdate", lines[stamps[0]])
         for line in lines[:databases[0]]:
-            if "--include" in line:
+            if "--include" in line or "--filter - **" in line:
                 self.assertNotIn("lastsync", line)
                 self.assertNotIn("lastupdate", line)
             else:
@@ -116,6 +116,17 @@ class UploadTest(unittest.TestCase):
             self.assertIn("--s3-no-head", line)
             self.assertIn("--s3-no-check-bucket", line)
         self.assertIn("--max-depth 1", stamp_line)
+
+    def test_sig_pass_excludes_database_and_files_signatures(self):
+        result = self.upload(failing_step="never")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sig_line = self.lines()[1]
+        self.assertIn(
+            "--filter - **/*.db* --filter - **/*.files* --filter + **/*.sig --filter - **",
+            sig_line,
+        )
+        self.assertNotIn("--include", sig_line)
 
 
 @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
