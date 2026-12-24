@@ -55,8 +55,8 @@ rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]
 echo "Ensure all .sig files are correct on R2"
 rclone copy "$STAGE" "$R2" ${VERBOSE_RCLONE:+"$VERBOSE_RCLONE"} "${BULK_FLAGS[@]}" \
   --checksum \
-  --exclude '**/*.db*' --exclude '**/*.files*' \
-  --include '**/*.sig'
+  --filter '- **/*.db*' --filter '- **/*.files*' \
+  --filter '+ **/*.sig' --filter '- **'
 
 # 2) Publish db/files, now that every package they name is there (~66 files,
 # so --no-traverse avoids a full-bucket listing; --checksum matches ARM)
